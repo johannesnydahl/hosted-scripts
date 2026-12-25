@@ -42,16 +42,85 @@ function _download() {
     # https://wiki.servarr.com/radarr/faq#radarr-wont-start-on-debian-11-or-older-systems-due-to-sqlite-version
     rm $HOME/Radarr4k/libe_sqlite3.so
     ln -s /usr/lib/x86_64-linux-gnu/libsqlite3.so.0 $HOME/Radarr4k/libe_sqlite3.so
+
+    _install_compatible_mono_unix || return 1
+}
+
+function _install_compatible_mono_unix() {
+    local library="$HOME/Radarr4k/libMono.Unix.so"
+    local package_version="7.1.0-final.1.21458.1"
+    local package_url="https://api.nuget.org/v3-flatcontainer/mono.unix/${package_version}/mono.unix.${package_version}.nupkg"
+    local package_member="runtimes/linux-x64/native/libMono.Unix.so"
+    local cache_dir="$HOME/.cache/radarr4k/mono-unix"
+    local package_file="$cache_dir/mono.unix.${package_version}.nupkg"
+    local compatible_library="$cache_dir/libMono.Unix.so"
+    local glibc_version required_glibc
+
+    # Keep the bundled helper unless it requests a newer glibc than this host.
+    if [[ ! -f "$library" ]]; then
+        return 0
+    fi
+
+    # Keep the Radarr copy when it already works. If inspection tools are not
+    # available, use the known-compatible upstream prebuilt below.
+    if command -v strings >/dev/null 2>&1 && command -v dpkg >/dev/null 2>&1 && command -v getconf >/dev/null 2>&1; then
+        glibc_version=$(getconf GNU_LIBC_VERSION | awk '{print $2}')
+        required_glibc=$(strings "$library" | sed -n 's/^GLIBC_//p' | sort -Vu | tail -n 1)
+        if [[ -n "$glibc_version" ]]; then
+            if [[ -z "$required_glibc" ]] || ! dpkg --compare-versions "$required_glibc" gt "$glibc_version"; then
+                return 0
+            fi
+            echo "Bundled libMono.Unix.so requires GLIBC $required_glibc; host has $glibc_version."
+        fi
+    else
+        echo "Cannot inspect bundled libMono.Unix.so; installing the upstream prebuilt helper."
+    fi
+
+    mkdir -p "$cache_dir"
+    if [[ ! -s "$package_file" ]]; then
+        echo "Downloading the upstream Mono.Unix Linux x64 prebuilt helper"
+        wget -q --show-progress "$package_url" -O "$package_file" || {
+            rm -f "$package_file"
+            echo "Could not download the Mono.Unix package"
+            return 1
+        }
+    fi
+
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -p "$package_file" "$package_member" > "$compatible_library" || {
+            rm -f "$compatible_library"
+            echo "Could not extract libMono.Unix.so from the NuGet package"
+            return 1
+        }
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import sys, zipfile; archive, member, output = sys.argv[1:]; data = zipfile.ZipFile(archive).read(member); open(output, "wb").write(data)' \
+            "$package_file" "$package_member" "$compatible_library" || {
+            rm -f "$compatible_library"
+            echo "Could not extract libMono.Unix.so from the NuGet package"
+            return 1
+        }
+    else
+        echo "Cannot extract the Mono.Unix package: install unzip or provide python3"
+        return 1
+    fi
+
+    if [[ ! -s "$compatible_library" ]]; then
+        echo "The Mono.Unix package did not contain a usable Linux x64 helper"
+        return 1
+    fi
+
+    cp "$compatible_library" "$library" || return 1
+    echo "Installed the upstream prebuilt libMono.Unix.so"
 }
 
 function _install() {
-    _download
+    _download || return 1
 
     port=$(port 8000 11000)
-    _systemd
-
     mkdir -p "$HOME/.config/systemd/user/"
     mkdir -p "$HOME/.config/Radarr4k/"
+    _systemd
+    systemctl --user daemon-reload
     
     echo "Installing the service"
     api_key=$(openssl rand -hex 16)
@@ -126,7 +195,10 @@ while true; do
             if [[ -f "$HOME/.install/.radarr4k.lock" ]]; then
                 echo "Radarr 4K is already installed."
             else
-                _install
+                if ! _install; then
+                    echo "Radarr 4K installation failed. See $log"
+                    exit 1
+                fi
             fi
             break
             ;;
@@ -134,7 +206,10 @@ while true; do
             if [[ -f "$HOME/.install/.radarr4k.lock" ]]; then
                 systemctl --user stop radarr4k
                 _systemd
-                _download
+                if ! _download; then
+                    echo "Radarr 4K download/compatibility update failed; service was left stopped. See $log"
+                    break
+                fi
                 systemctl --user daemon-reload
                 systemctl --user start radarr4k
                 echo "Radarr 4K has been upgraded to the latest version"
